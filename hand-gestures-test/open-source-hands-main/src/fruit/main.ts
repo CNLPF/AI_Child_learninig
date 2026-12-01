@@ -1,6 +1,6 @@
 import { listCameras, cameraError } from './camera';
-import { paintOrchard } from './scenery';
 import { GameAudio, type FruitSound } from './audio';
+import { drawFruitSprite } from './sprites';
 import {
   createHands,
   drawHand,
@@ -14,8 +14,10 @@ import { bladeSpeed, hitTime, swingBonus, type BladeSample, type Point } from '.
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('game');
+const palette = getComputedStyle(document.documentElement);
+const trailCore = palette.getPropertyValue('--trail-core').trim();
+const trailAccent = palette.getPropertyValue('--accent-main').trim();
 const ctx = canvas.getContext('2d')!;
-const scenery = $<HTMLCanvasElement>('scenery');
 const video = $<HTMLVideoElement>('video');
 const skeleton = $<HTMLCanvasElement>('skeleton');
 const skeletonCtx = skeleton.getContext('2d')!;
@@ -27,7 +29,9 @@ type TargetKind = FruitKind | 'bomb';
 type TargetState = 'whole' | 'half';
 type RoundMode = 'classic' | 'arcade';
 const ARCADE_DURATION = 60_000;
-const SPAWN_INTERVAL_SCALE = 0.75;
+const SPAWN_INTERVAL_SCALE = 0.60;
+const BOMB_CHANCE_PER_ELIGIBLE_WAVE = 0.135;
+const WHOLE_TARGET_SPEED = 1.14;
 const MAX_WHOLE_TARGETS = 10;
 
 type Target = Point & {
@@ -62,25 +66,10 @@ type EffectText = Point & {
   maxLife: number;
 };
 
-type SlashFx = Point & {
-  angle: number;
-  life: number;
-};
-
-type AmbientLeaf = Point & {
-  vx: number;
-  vy: number;
-  angle: number;
-  spin: number;
-  size: number;
-  hue: string;
-  life: number;
-};
-
 const FRUIT_STYLES: Record<FruitKind, { rind: string; rindDark: string; flesh: string; glow: string; seed: string }> = {
   apple: { rind: '#ef5a4c', rindDark: '#9d292d', flesh: '#fff0be', glow: '#ffb08c', seed: '#663a24' },
   orange: { rind: '#ffad2f', rindDark: '#c66b16', flesh: '#ffdf7d', glow: '#ffd56e', seed: '#9c5f24' },
-  lime: { rind: '#91ce55', rindDark: '#4e8c38', flesh: '#e4f69c', glow: '#c7ed7f', seed: '#3d6b32' },
+  mango: { rind: '#e9a437', rindDark: '#9c522b', flesh: '#ffc55c', glow: '#f2c167', seed: '#f1dfb4' },
   watermelon: { rind: '#438b50', rindDark: '#204d36', flesh: '#ff6c67', glow: '#ff9b7e', seed: '#391d1e' },
   strawberry: { rind: '#ee365d', rindDark: '#8b1644', flesh: '#ffd3ca', glow: '#ff896f', seed: '#ffdc8e' },
   kiwi: { rind: '#906740', rindDark: '#553b28', flesh: '#a7df5b', glow: '#d6a467', seed: '#29251c' },
@@ -102,12 +91,15 @@ let best = 0;
 let cutCount = 0;
 let maxStreak = 0;
 let swingHits = 0;
+let comboFeedbackUntil = 0;
 let maxSwing = 0;
 let lastFastSample = -Infinity;
 let activePointer: number | null = null;
 let gestureId: number | null = null;
 
 const pauseMenu = $<HTMLDialogElement>('pause-menu');
+const settings = $<HTMLDialogElement>('settings');
+const result = $<HTMLDialogElement>('gameover');
 const preview = document.querySelector<HTMLElement>('.preview')!;
 let score = 0;
 let lives = 3;
@@ -119,7 +111,6 @@ let effectTexts: EffectText[] = [];
 let trail: (Point & { t: number })[] = [];
 let previous: BladeSample | null = null;
 let cursor: Point | null = null;
-let slashFx: SlashFx | null = null;
 let last = 0;
 let spawnAt = 0;
 let nextTargetId = 1;
@@ -143,8 +134,6 @@ let flowUntil = 0;
 let flowWasActive = false;
 let lastFlowPct = -1;
 let lastFlowRunning = false;
-let ambientLeaves: AmbientLeaf[] = [];
-let nextLeafAt = 0;
 
 const keys = new Set<string>();
 const bot = new URLSearchParams(location.search).has('bot');
@@ -152,7 +141,10 @@ const mobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent
   || (navigator.maxTouchPoints > 1 && window.matchMedia('(pointer: coarse)').matches)
   || window.innerWidth <= 760;
 
-function setStatus(text: string): void {
+function setStatus(text: string, visible = false): void {
+  $('status').hidden = !visible;
+  $('status').classList.toggle('preview-off', !previewEnabled || mode !== 'camera');
+  $('status').classList.toggle('ready', visible && text === '摄像头已就绪');
   if (text === statusText) return;
   statusText = text;
   $('status').textContent = text;
@@ -166,9 +158,9 @@ function syncModeButtons(): void {
   $('mode-mouse').setAttribute('aria-pressed', String(mode === 'mouse'));
 }
 
-function holdStatus(text: string, holdMs = 800): void {
+function holdStatus(text: string, holdMs = 800, visible = false): void {
   statusHoldUntil = performance.now() + holdMs;
-  setStatus(text);
+  setStatus(text, visible);
 }
 
 function readPreference(key: string): string | null {
@@ -183,6 +175,9 @@ function updateHud(): void {
   $('score').textContent = String(score);
   $('best').textContent = String(best);
   $('lives').textContent = String(lives);
+  $('lives-stat').querySelectorAll('.hearts span').forEach((heart, index) => {
+    heart.classList.toggle('depleted', index >= lives);
+  });
 }
 
 function updateTimer(): void {
@@ -240,7 +235,7 @@ function activateFlow(now: number): void {
     impactZoom = Math.max(impactZoom, 0.012);
   }
   audio.playFlow();
-  holdStatus('流光时刻 · 7 秒双倍切片', 1500);
+  holdStatus('流光时刻 · 双倍得分', 1500);
   updateFlowHud(now);
 }
 
@@ -272,8 +267,8 @@ function traceFruitShape(kind: FruitKind, radius: number): void {
     ctx.bezierCurveTo(radius * 1.03, radius * 0.4, radius * 1.42, -radius * 1.12, 0, -radius * 0.66);
   } else if (kind === 'kiwi') {
     ctx.ellipse(0, 0, radius, radius * 0.8, 0, 0, Math.PI * 2);
-  } else if (kind === 'lime') {
-    ctx.ellipse(0, 0, radius * 0.9, radius, 0.18, 0, Math.PI * 2);
+  } else if (kind === 'mango') {
+    ctx.ellipse(0, 0, radius * 0.81, radius, 0.35, 0, Math.PI * 2);
   } else {
     ctx.arc(0, 0, radius, 0, Math.PI * 2);
   }
@@ -335,8 +330,8 @@ function drawFruitBody(kind: FruitKind, radius: number): void {
       ctx.quadraticCurveTo(radius * x + radius * 0.2, 0, radius * x - radius * 0.18, radius);
       ctx.stroke();
     }
-  } else if (kind === 'lime') {
-    ctx.fillStyle = 'rgba(244,255,173,.3)';
+  } else if (kind === 'mango') {
+    ctx.fillStyle = 'rgba(131,77,30,.2)';
     for (let i = 0; i < 12; i++) {
       const angle = i * 2.15;
       ctx.beginPath();
@@ -383,7 +378,7 @@ function drawCutInterior(kind: FruitKind, radius: number): void {
       ctx.ellipse(Math.cos(angle) * radius * 0.51, Math.sin(angle) * radius * 0.45, radius * 0.045, radius * 0.023, angle, 0, Math.PI * 2);
       ctx.fill();
     }
-  } else if (kind === 'orange' || kind === 'lime') {
+  } else if (kind === 'orange') {
     ctx.strokeStyle = kind === 'orange' ? 'rgba(201,119,30,.55)' : 'rgba(77,132,48,.48)';
     ctx.lineWidth = 1.5;
     for (let i = 0; i < 8; i++) {
@@ -412,6 +407,11 @@ function drawCutInterior(kind: FruitKind, radius: number): void {
       ctx.ellipse(radius * x, radius * y, radius * 0.055, radius * 0.09, angle, 0, Math.PI * 2);
       ctx.fill();
     }
+  } else if (kind === 'mango') {
+    ctx.fillStyle = style.seed;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radius * 0.47, radius * 0.22, -0.28, 0, Math.PI * 2);
+    ctx.fill();
   } else {
     ctx.fillStyle = style.seed;
     for (const x of [-0.15, 0.15]) {
@@ -432,7 +432,7 @@ function drawBomb(radius: number, now: number): void {
   ctx.beginPath();
   ctx.arc(0, 0, radius, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = '#ff704c';
+  ctx.strokeStyle = '#E97870';
   ctx.lineWidth = 2;
   ctx.stroke();
 
@@ -441,22 +441,22 @@ function drawBomb(radius: number, now: number): void {
   ctx.lineCap = 'round';
   ctx.beginPath();
   ctx.moveTo(radius * 0.12, -radius * 0.94);
-  ctx.quadraticCurveTo(radius * 0.66, -radius * 1.45, radius * 0.42, -radius * 1.74);
+  ctx.quadraticCurveTo(radius * 0.66, -radius * 1.15, radius * 0.42, -radius * 1.13);
   ctx.stroke();
 
-  const flicker = 0.72 + Math.sin(now * 0.035) * 0.2 + Math.sin(now * 0.071) * 0.08;
-  const spark = ctx.createRadialGradient(radius * 0.42, -radius * 1.75, 1, radius * 0.42, -radius * 1.75, radius * 0.45);
+  const flicker = 0.74 + Math.sin(now * 0.011) * 0.11;
+  const spark = ctx.createRadialGradient(radius * 0.42, -radius * 1.17, 1, radius * 0.42, -radius * 1.17, radius * 0.45);
   spark.addColorStop(0, '#fffbd2');
   spark.addColorStop(0.3, '#ffd35a');
   spark.addColorStop(1, 'rgba(255,86,42,0)');
   ctx.globalAlpha = flicker;
   ctx.fillStyle = spark;
   ctx.beginPath();
-  ctx.arc(radius * 0.42, -radius * 1.75, radius * 0.45, 0, Math.PI * 2);
+  ctx.arc(radius * 0.42, -radius * 1.17, radius * 0.45, 0, Math.PI * 2);
   ctx.fill();
   ctx.globalAlpha = 1;
 
-  ctx.fillStyle = '#ff7755';
+  ctx.fillStyle = '#E97870';
   ctx.font = `900 ${Math.max(8, radius * 0.3)}px "Segoe UI", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -493,6 +493,10 @@ function drawTarget(target: Target, now: number): void {
       ctx.textAlign = 'center';
       ctx.fillText(target.rarity === 'ice' ? '❄' : '✦', 0, -target.r * 1.38);
     }
+    if (drawFruitSprite(ctx, target.kind, target.r)) {
+      ctx.restore();
+      return;
+    }
     drawFruitBody(target.kind, target.r);
     ctx.strokeStyle = '#9f7443';
     ctx.lineWidth = 3;
@@ -523,42 +527,37 @@ function drawTarget(target: Target, now: number): void {
   ctx.beginPath();
   ctx.rect(-target.r - 8, target.side < 0 ? -target.r - 8 : 0, target.r * 2 + 16, target.r + 8);
   ctx.clip();
-  drawFruitBody(target.kind, target.r);
-  drawCutInterior(target.kind, target.r);
+  if (!drawFruitSprite(ctx, target.kind, target.r)) drawFruitBody(target.kind, target.r);
   ctx.restore();
 
-  ctx.strokeStyle = 'rgba(255,244,205,.92)';
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(-target.r * 0.92, 0);
-  ctx.lineTo(target.r * 0.92, 0);
-  ctx.stroke();
+  ctx.translate(0, target.side * -target.r * 0.06);
+  ctx.scale(1, target.side * 0.42);
+  drawCutInterior(target.kind, target.r);
   ctx.restore();
 }
 
 function drawTrail(): void {
-  trail = trail.filter((point) => performance.now() - point.t < 160);
-  if (trail.length < 2) return;
-  const flowing = isFlowActive();
   const now = performance.now();
+  const lifetime = 135;
+  trail = trail.filter((point) => now - point.t < lifetime);
+  if (trail.length < 2) return;
   ctx.save();
   ctx.lineCap = 'round';
+  ctx.strokeStyle = trailCore;
+  if (shakeEnabled) {
+    ctx.shadowColor = trailAccent;
+    ctx.shadowBlur = isFlowActive() ? 11 : 7;
+  }
   for (let i = 1; i < trail.length; i++) {
+    const start = trail[i - 1];
     const end = trail[i];
-    const strength = Math.max(0, 1 - (now - end.t) / 160);
+    const strength = Math.max(0, 1 - (now - end.t) / lifetime);
+    const speed = Math.hypot(end.x - start.x, end.y - start.y) / Math.max(1, end.t - start.t);
+    ctx.globalAlpha = strength * 0.87;
+    ctx.lineWidth = 1 + strength * Math.min(shakeEnabled ? 6 : 3, speed * 1.6);
     ctx.beginPath();
-    ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+    ctx.moveTo(start.x, start.y);
     ctx.lineTo(end.x, end.y);
-    if (shakeEnabled) {
-      ctx.globalAlpha = strength * 0.34;
-      ctx.strokeStyle = flowing ? '#ffe480' : '#4fe8ef';
-      ctx.lineWidth = 14 * strength + 2;
-      ctx.stroke();
-    }
-    ctx.globalAlpha = strength * 0.88;
-    ctx.strokeStyle = flowing ? '#fff6b1' : '#e7ffff';
-    ctx.lineWidth = 4 * strength + 1;
     ctx.stroke();
   }
   ctx.restore();
@@ -583,53 +582,13 @@ function drawParticles(): void {
   }
 }
 
-function updateAmbient(dt: number, now: number): void {
-  if (ambientLeaves.length < 12 && now > nextLeafAt) {
-    ambientLeaves.push({
-      x: width * (0.08 + Math.random() * 0.84),
-      y: -14,
-      vx: -8 + Math.random() * 16,
-      vy: 13 + Math.random() * 16,
-      angle: Math.random() * Math.PI,
-      spin: (Math.random() - 0.5) * 0.8,
-      size: 3 + Math.random() * 5,
-      hue: Math.random() > 0.55 ? '#f1bd6c' : '#9fc47b',
-      life: 8,
-    });
-    nextLeafAt = now + 520 + Math.random() * 620;
-  }
-  for (const leaf of ambientLeaves) {
-    leaf.life -= dt;
-    leaf.x += (leaf.vx + Math.sin(now * 0.0013 + leaf.y * 0.01) * 12) * dt;
-    leaf.y += leaf.vy * dt;
-    leaf.angle += leaf.spin * dt;
-  }
-  ambientLeaves = ambientLeaves.filter((leaf) => leaf.life > 0 && leaf.y < height + 20);
-}
-
-function drawAmbient(): void {
-  ctx.save();
-  for (const leaf of ambientLeaves) {
-    ctx.save();
-    ctx.translate(leaf.x, leaf.y);
-    ctx.rotate(leaf.angle);
-    ctx.globalAlpha = Math.min(0.24, leaf.life * 0.08);
-    ctx.fillStyle = leaf.hue;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, leaf.size * 1.8, leaf.size * 0.62, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-  ctx.restore();
-}
-
 function addParticle(particle: Particle): void {
   if (particles.length < (shakeEnabled ? 150 : 65)) particles.push(particle);
 }
 
 function burstFruit(target: Target, cutAngle: number, special: boolean): void {
   const style = fruitStyle(target.kind as FruitKind);
-  for (let i = 0; i < (shakeEnabled ? (special ? 22 : 14) : 6); i++) {
+  for (let i = 0; i < (shakeEnabled ? (special ? 13 : 8) : 4); i++) {
     const angle = cutAngle + Math.PI / 2 * (i % 2 ? 1 : -1) + (Math.random() - 0.5) * 0.72;
     const speed = 80 + Math.random() * 210;
     addParticle({
@@ -648,7 +607,7 @@ function burstFruit(target: Target, cutAngle: number, special: boolean): void {
 
 function burstBomb(target: Target): void {
   const colors = ['#fff2a2', '#ffbe4f', '#ff7549', '#ff3b37', '#d9e2e4'];
-  for (let i = 0; i < (shakeEnabled ? 32 : 10); i++) {
+  for (let i = 0; i < (shakeEnabled ? 18 : 6); i++) {
     const angle = Math.random() * Math.PI * 2;
     const speed = 90 + Math.random() * 390;
     addParticle({
@@ -721,13 +680,15 @@ function onFruitCut(target: Target, cutAngle: number): void {
   const label = target.rarity === 'gold' ? '金果 ' : target.rarity === 'ice' ? '冰冻 ' : critical ? '暴击 ' : '';
   const color = target.rarity === 'ice' ? '#a8ecff' : special ? '#ffe489' : '#fff3c8';
   addEffectText(target, `${label}+${gained + bonus}`, color);
-  if (swingHits === 3) {
-    addEffectText({ ...target, x: width / 2, y: height * 0.28 }, '三果连切', '#a8ffff');
-    audio.playCue('combo');
+  if (swingHits === 2 || swingHits === 3) {
+    const readout = $('combo-readout');
+    readout.textContent = `连击 ×${swingHits}`;
+    readout.hidden = false;
+    comboFeedbackUntil = roundTime + 720;
+    if (swingHits === 3) audio.playCue('combo');
   } else if (combo === 5 || combo === 10 || combo === 20) {
     holdStatus(`连续命中 ${combo} 次`);
   }
-  slashFx = { x: target.x, y: target.y, angle: cutAngle, life: 0.16 };
   if (shakeEnabled && special) {
     trauma = Math.min(0.6, trauma + 0.26);
     impactZoom = Math.max(impactZoom, 0.014);
@@ -737,13 +698,15 @@ function onFruitCut(target: Target, cutAngle: number): void {
   if (special) audio.playCue('special');
 }
 
-function onBombHit(target: Target, cutAngle: number): void {
+function onBombHit(target: Target): void {
   const arcade = roundMode === 'arcade';
   if (arcade) score = Math.max(0, score - 30);
   else lives = Math.max(0, lives - 1);
   combo = 0;
   comboUntil = 0;
   swingHits = 0;
+  comboFeedbackUntil = 0;
+  $('combo-readout').hidden = true;
   flowCharge = 0;
   flowUntil = 0;
   flowWasActive = false;
@@ -751,10 +714,9 @@ function onBombHit(target: Target, cutAngle: number): void {
   updateHud();
   burstBomb(target);
   addEffectText(target, arcade ? '−30 分' : lives > 0 ? '护盾 −1' : '本局结束', '#ffb08f');
-  slashFx = { x: target.x, y: target.y, angle: cutAngle, life: 0.22 };
   if (shakeEnabled) {
-    trauma = 0.78;
-    impactZoom = Math.max(impactZoom, 0.025);
+    trauma = 0.53;
+    impactZoom = Math.max(impactZoom, 0.012);
     hitStopUntil = Math.max(hitStopUntil, performance.now() + 85);
   }
   audio.playBomb();
@@ -802,8 +764,9 @@ function slice(point: Point, enabled: boolean, at: number): void {
 
   if (calibrating) {
     calibrating = false;
+    $('stage').classList.remove('calibrating');
     handSeenAt = performance.now();
-    holdStatus('校准完成 · 开始切水果');
+    holdStatus('摄像头已就绪', 800, true);
     clearBlade();
     return;
   }
@@ -816,7 +779,7 @@ function slice(point: Point, enabled: boolean, at: number): void {
   for (const { target } of hits) {
     if (!active) break;
     fruits.splice(fruits.indexOf(target), 1);
-    if (target.kind === 'bomb') onBombHit(target, cutAngle);
+    if (target.kind === 'bomb') onBombHit(target);
     else onFruitCut(target, cutAngle);
   }
 }
@@ -831,7 +794,7 @@ function updateSkeleton(frame: GestureFrame): void {
   skeletonCtx.clearRect(0, 0, skeletonWidth, skeletonHeight);
   skeletonCtx.save();
   skeletonCtx.setLineDash([4, 4]);
-  skeletonCtx.strokeStyle = 'rgba(213,243,156,.5)';
+  skeletonCtx.strokeStyle = 'rgba(226,193,138,.6)';
   skeletonCtx.lineWidth = 1;
   skeletonCtx.strokeRect(
     GESTURE_REGION.x0 * skeletonWidth,
@@ -842,7 +805,7 @@ function updateSkeleton(frame: GestureFrame): void {
   skeletonCtx.restore();
   for (const hand of frame.hands) {
     drawHand(skeletonCtx, hand.landmarks, skeletonWidth, skeletonHeight, {
-      color: '#d5f39c',
+      color: '#e2c18a',
       lineWidth: 2,
       jointRadius: 2,
     });
@@ -861,7 +824,7 @@ const handOptions = {
     if (!hand) {
       gestureId = null;
       clearBlade();
-      if (performance.now() >= statusHoldUntil) setStatus(calibrating ? '校准 · 请将手掌朝向镜头' : '未检测到手 · 请将手掌朝向镜头');
+      if (performance.now() >= statusHoldUntil) setStatus(calibrating ? '校准 · 请将手掌朝向镜头' : '未检测到手', mode === 'camera');
       return;
     }
     handSeenAt = performance.now();
@@ -871,7 +834,7 @@ const handOptions = {
     const cutting = hand.features.curl[1] < 0.55 && hand.pose !== 'fist';
     slice({ x: point.x * width, y: point.y * height }, cutting, performance.now());
     if (performance.now() >= statusHoldUntil) {
-      setStatus(calibrating ? '校准 · 伸直食指试挥一次' : cutting ? '食指刀光已就绪 · 挥动切割' : '伸直食指开刀 · 握拳收刀');
+      setStatus(calibrating ? '校准 · 伸直食指试挥一次' : '', calibrating);
     }
   },
 };
@@ -888,8 +851,7 @@ function spawnTarget(forceBomb = false, lane?: number, fruitOnly = false): void 
   if (!forceBomb && fruits.filter((target) => target.state === 'whole').length >= MAX_WHOLE_TARGETS) return;
   const arcade = roundMode === 'arcade';
   const bombEligible = !fruitOnly && (arcade ? roundTime >= 8000 : score >= 3);
-  // More waves per second, with a lower bomb chance per eligible wave.
-  const bomb = forceBomb || (bombEligible && Math.random() < 0.15 * SPAWN_INTERVAL_SCALE);
+  const bomb = forceBomb || (bombEligible && Math.random() < BOMB_CHANCE_PER_ELIGIBLE_WAVE);
   const kind: TargetKind = bomb ? 'bomb' : FRUIT_KINDS[Math.floor(Math.random() * FRUIT_KINDS.length)];
   const rareRoll = arcade && !bomb && roundTime >= 12_000 ? Math.random() : 1;
   fruits.push({
@@ -913,24 +875,24 @@ function spawnTarget(forceBomb = false, lane?: number, fruitOnly = false): void 
 function setMode(next: Mode): void {
   mode = next;
   calibrating = next === 'camera' && roundTime === 0;
+  $('stage').classList.toggle('calibrating', calibrating);
   handSeenAt = performance.now();
   gestureId = null;
   activePointer = null;
   keys.clear();
   clearBlade();
   syncModeButtons();
-  $('preview-toggle').hidden = next !== 'camera';
   preview.style.display = next === 'camera' && previewEnabled ? 'block' : 'none';
   $<HTMLButtonElement>('stop').hidden = next !== 'camera';
+  $('apply-camera').hidden = next !== 'camera';
   setStatus(next === 'mouse'
     ? (mobileDevice ? '触屏控制 · 按住拖动切割' : '鼠标控制 · 按住划动切割')
-    : calibrating ? '校准 · 伸直食指试挥一次' : '手势控制 · 伸直食指挥动');
+    : calibrating ? '校准 · 伸直食指试挥一次' : '', calibrating);
 }
 
 function setMenuOpen(open: boolean): void {
   $('stage').classList.toggle('menu-open', open);
   canvas.inert = open;
-  for (const overlay of document.querySelectorAll<HTMLElement>('.topline, .bottomline')) overlay.inert = open;
 }
 
 function begin(next: Mode): void {
@@ -943,6 +905,8 @@ function begin(next: Mode): void {
   iceUntil = 0;
   last = performance.now();
   cutCount = maxStreak = maxSwing = 0;
+  comboFeedbackUntil = 0;
+  $('combo-readout').hidden = true;
   activePointer = null;
   keys.clear();
   score = 0;
@@ -960,17 +924,14 @@ function begin(next: Mode): void {
   flowWasActive = false;
   lastFlowPct = -1;
   lastFlowRunning = false;
-  ambientLeaves = [];
-  nextLeafAt = 0;
-  spawnAt = 250;
-  slashFx = null;
+  spawnAt = 180;
   statusHoldUntil = 0;
   setMode(next);
   updateTimer();
   updateHud();
   updateFlowHud();
-  $('welcome').style.display = 'none';
-  $('gameover').hidden = true;
+  $('welcome').hidden = true;
+  if (result.open) result.close();
   setMenuOpen(false);
   canvas.focus({ preventScroll: true });
 }
@@ -985,16 +946,16 @@ function finishGame(reason: string): void {
     savePreference('best:' + roundMode, String(best));
     updateHud();
   }
-  $('final-score').textContent = `${score} 分${record ? ' · 新纪录' : ''}`;
-  $('final-note').textContent = `${reason} · 切开 ${cutCount} 个 · 最长连续命中 ${maxStreak} · 单刀最多 ${maxSwing} 个`;
-  $('gameover').hidden = false;
+  $('final-score').textContent = `本局 ${score} 分 · 最佳 ${best} 分${record ? ' · 新纪录' : ''}`;
+  $('final-note').textContent = `${reason} · 切开 ${cutCount} 个\n最长连续命中 ${maxStreak} · 单刀最多 ${maxSwing} 个`;
   setMenuOpen(true);
-  $('again').focus();
+  result.showModal();
 }
 
 function showMenu(): void {
   runId += 1;
   if (!startingCamera) resetHands();
+  if (settings.open) settings.close();
   active = false;
   if (pauseMenu.open) pauseMenu.close();
   activePointer = null;
@@ -1004,8 +965,8 @@ function showMenu(): void {
   updateTimer();
   setStatus('等待开始');
   $<HTMLButtonElement>('pause').disabled = true;
-  $('welcome').style.display = 'flex';
-  $('gameover').hidden = true;
+  $('welcome').hidden = false;
+  if (result.open) result.close();
   $('error').textContent = '';
   setMenuOpen(true);
   $(roundMode).focus();
@@ -1017,6 +978,7 @@ function pauseGame(reason = '游戏暂停'): void {
   keys.clear();
   activePointer = null;
   $('pause-title').textContent = reason;
+  $('pause-score').textContent = `本局 ${score} 分 · 最佳 ${best} 分`;
   pauseMenu.showModal();
 }
 
@@ -1027,6 +989,7 @@ pauseMenu.addEventListener('close', () => {
 });
 $('pause').onclick = () => pauseGame();
 $('resume').onclick = () => pauseMenu.close();
+result.addEventListener('cancel', (event) => event.preventDefault());
 $('pause-exit').onclick = $('result-menu').onclick = showMenu;
 $('arcade').onclick = () => selectRound('arcade');
 $('classic').onclick = () => selectRound('classic');
@@ -1048,14 +1011,64 @@ $('refresh').onclick = () => void refreshDevices();
 void refreshDevices();
 
 let startingCamera = false;
-$<HTMLButtonElement>('camera').onclick = async () => {
+let menuInput: 'camera' | 'mouse' = 'mouse';
+
+function refreshCameraButtons(): void {
+  $('setup-start').textContent = startingCamera ? '正在打开摄像头…' : '开启摄像头';
+  for (const id of ['setup-start', 'mode-camera', 'apply-camera', 'refresh']) {
+    $<HTMLButtonElement>(id).disabled = startingCamera;
+  }
+}
+
+function showSettings(setup = false): void {
+  $('settings-title').textContent = setup ? '摄像头准备' : '设置';
+  $('setup-note').hidden = !setup;
+  $('setup-start').hidden = !setup;
+  $('setup-mouse').hidden = !setup;
+  $('feedback-settings').hidden = setup;
+  $('settings-input').hidden = !active || setup;
+  $('tracking-link').hidden = active || setup || result.open;
+  $('error').textContent = '';
+  settings.showModal();
+  if (setup) $('setup-start').focus();
+}
+
+function closeSettings(): void {
+  if (startingCamera) runId += 1;
+  settings.close();
+}
+
+$('home-settings').onclick = $('pause-settings').onclick = $('result-settings').onclick = () => showSettings();
+$('settings-close').onclick = closeSettings;
+settings.addEventListener('cancel', (event) => {
+  event.preventDefault();
+  closeSettings();
+});
+
+function startWithMouse(): void {
+  if (startingCamera) runId += 1;
+  else resetHands();
+  if (settings.open) settings.close();
+  void audio.unlock();
+  begin('mouse');
+}
+
+function selectMenuInput(input: 'camera' | 'mouse'): void {
+  if (startingCamera && menuInput === 'camera' && input === 'mouse') runId += 1;
+  menuInput = input;
+  $('camera').setAttribute('aria-pressed', String(input === 'camera'));
+  $('mouse').setAttribute('aria-pressed', String(input === 'mouse'));
+  $('error').textContent = '';
+  refreshCameraButtons();
+}
+
+async function openCamera(): Promise<void> {
   if (startingCamera) return;
   startingCamera = true;
   void audio.unlock();
-  const button = $<HTMLButtonElement>('camera');
   const device = $<HTMLSelectElement>('device');
-  button.disabled = device.disabled = true;
-  button.textContent = '正在打开摄像头…';
+  device.disabled = true;
+  refreshCameraButtons();
   $('error').textContent = '';
   const cameraRun = runId;
 
@@ -1090,20 +1103,21 @@ $<HTMLButtonElement>('camera').onclick = async () => {
       throw new DOMException('Camera stream is unavailable', 'NotReadableError');
     }
     hands.inject(null);
+    if (settings.open && !active) settings.close();
     if (active) {
       setMode('camera');
       if (!pauseMenu.open) canvas.focus({ preventScroll: true });
     } else begin('camera');
-    preview.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
     hands.tracker.onEnded = () => {
       resetHands();
       setMode('mouse');
-      holdStatus('摄像头已断开 · 已切换备用控制', 2500);
+      holdStatus('摄像头已断开 · 已切换备用控制', 2500, true);
     };
     void refreshDevices();
   } catch (error) {
     resetHands();
     if (cameraRun !== runId) return;
+    if (mode === 'camera') setMode('mouse');
     preview.style.display = 'none';
     $('error').textContent = cameraError(error);
     if (mode === 'mouse') holdStatus('无法开启摄像头 · 保持鼠标控制', 1800);
@@ -1111,15 +1125,21 @@ $<HTMLButtonElement>('camera').onclick = async () => {
     await refreshDevices();
   } finally {
     startingCamera = false;
-    button.disabled = device.disabled = false;
-    button.textContent = '开启摄像头';
+    device.disabled = false;
+    refreshCameraButtons();
   }
-};
+}
 
-$('mouse').onclick = () => {
-  void audio.unlock();
-  if (!startingCamera) resetHands();
-  begin('mouse');
+$('camera').onclick = () => selectMenuInput('camera');
+$('mouse').onclick = () => selectMenuInput('mouse');
+$('start-game').onclick = () => {
+  if (menuInput === 'camera') showSettings(true);
+  else startWithMouse();
+};
+$('setup-start').onclick = $('apply-camera').onclick = () => void openCamera();
+$('setup-mouse').onclick = () => {
+  selectMenuInput('mouse');
+  startWithMouse();
 };
 
 $('mode-mouse').onclick = () => {
@@ -1135,13 +1155,14 @@ $('mode-mouse').onclick = () => {
 
 $('mode-camera').onclick = () => {
   if (mode === 'camera' || mode === 'bot') return;
-  $<HTMLButtonElement>('camera').click();
+  void openCamera();
 };
 
 $('stop').onclick = showMenu;
 $('preview-toggle').onclick = () => {
   previewEnabled = !previewEnabled;
-  preview.style.display = previewEnabled ? 'block' : 'none';
+  preview.style.display = previewEnabled && mode === 'camera' ? 'block' : 'none';
+  $('status').classList.toggle('preview-off', !previewEnabled || mode !== 'camera');
   toggleEffect('preview-toggle', previewEnabled);
 };
 
@@ -1225,7 +1246,7 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', (event) => {
   if (event.persisted && mode === 'camera') {
     setMode('mouse');
-    holdStatus('已切换备用控制，可重新开启摄像头');
+    holdStatus('已切换备用控制，可在设置中开启摄像头', 1800, true);
   }
 });
 
@@ -1243,7 +1264,6 @@ function resizeArena(): void {
   height = rect.height;
   canvas.width = Math.round(width * pixelRatio);
   canvas.height = Math.round(height * pixelRatio);
-  paintOrchard(scenery, width, height, Math.min(pixelRatio, 1.5));
   clearBlade();
 }
 
@@ -1251,6 +1271,7 @@ function render(now: number): void {
   requestAnimationFrame(render);
   const elapsed = Math.max(0, now - last);
   if (mode === 'camera' && !calibrating && now - handSeenAt >= 2200) pauseGame('手势失去跟踪');
+  if (mode === 'mouse' && now >= statusHoldUntil) $('status').hidden = true;
   const running = active && !calibrating && !pauseMenu.open && !document.hidden;
   const realDt = Math.min(0.04, elapsed / 1000);
   const gameDt = running && now >= hitStopUntil ? realDt : 0;
@@ -1263,6 +1284,10 @@ function render(now: number): void {
 
   if (running) {
     roundTime += elapsed;
+    if (comboFeedbackUntil && roundTime >= comboFeedbackUntil) {
+      comboFeedbackUntil = 0;
+      $('combo-readout').hidden = true;
+    }
     updateTimer();
     if (roundMode === 'arcade' && roundTime >= ARCADE_DURATION) finishGame('时间到');
   }
@@ -1309,7 +1334,9 @@ function render(now: number): void {
     }
 
     for (const fruit of fruits) {
-      const fruitDt = roundTime < iceUntil && fruit.state === 'whole' && fruit.kind !== 'bomb' ? gameDt * 0.55 : gameDt;
+      const whole = fruit.state === 'whole';
+      const frozen = whole && fruit.kind !== 'bomb' && roundTime < iceUntil;
+      const fruitDt = gameDt * (whole ? WHOLE_TARGET_SPEED : 1) * (frozen ? 0.55 : 1);
       fruit.vy += 520 * fruitDt;
       fruit.x += fruit.vx * fruitDt;
       fruit.y += fruit.vy * fruitDt;
@@ -1326,7 +1353,6 @@ function render(now: number): void {
       particle.vx *= 1 - Math.min(0.9, gameDt * 1.6);
     }
     particles = particles.filter((particle) => particle.life > 0);
-    if (shakeEnabled) updateAmbient(gameDt, now);
   }
 
   trauma = Math.max(0, trauma - realDt * 1.55);
@@ -1350,31 +1376,6 @@ function render(now: number): void {
   ctx.scale(zoom, zoom);
   ctx.translate(-width / 2 + shakeX, -height / 2 + shakeY);
 
-  if (shakeEnabled) drawAmbient();
-
-  if (slashFx) {
-    slashFx.life -= realDt;
-    if (slashFx.life > 0 && shakeEnabled) {
-      ctx.save();
-      ctx.translate(slashFx.x, slashFx.y);
-      ctx.rotate(slashFx.angle);
-      ctx.globalAlpha = Math.max(0, slashFx.life / 0.16);
-      ctx.strokeStyle = isFlowActive() ? 'rgba(112,255,204,.5)' : 'rgba(79,232,239,.5)';
-      ctx.lineWidth = 20;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(-74, 0);
-      ctx.lineTo(74, 0);
-      ctx.stroke();
-      ctx.strokeStyle = '#fffbd5';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(-58, 0);
-      ctx.lineTo(58, 0);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
 
   for (const fruit of fruits) drawTarget(fruit, now);
   drawParticles();
@@ -1390,11 +1391,11 @@ function render(now: number): void {
     ctx.fillStyle = effect.color;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = '900 22px Georgia, "Microsoft YaHei", sans-serif';
+    ctx.font = '700 20px "Microsoft YaHei", system-ui, sans-serif';
     ctx.translate(effect.x, effect.y - progress * 42);
     ctx.scale(scale, scale);
-    ctx.strokeStyle = '#102a2b';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#101c2d';
+    ctx.lineWidth = 2;
     ctx.lineJoin = 'round';
     ctx.strokeText(effect.text, 0, 0);
     ctx.fillText(effect.text, 0, 0);
@@ -1404,7 +1405,7 @@ function render(now: number): void {
 
   drawTrail();
   if (cursor) {
-    ctx.strokeStyle = '#efffd0';
+    ctx.strokeStyle = '#f5f0e7';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(cursor.x, cursor.y, 8, 0, Math.PI * 2);
@@ -1425,8 +1426,8 @@ requestAnimationFrame(render);
 if (bot) begin('bot');
 else if (mobileDevice) {
   $('mode-mouse').textContent = '触屏控制';
-  $('mouse').textContent = '进入触屏游戏';
-  begin('mouse');
+  $('setup-mouse').textContent = '改用触屏';
+  $('mouse').textContent = '触屏模式';
 }
 
 Object.assign(window, {

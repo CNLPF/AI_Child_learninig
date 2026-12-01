@@ -7,92 +7,110 @@
     <link rel="stylesheet" href="/src/fruit/style.css">
   </head>
   <body>
-    <header>
-      <div class="brand">
-        <h1>流光果园</h1>
-      </div>
-      <div class="hud">
-        <span class="score">得分 <strong id="score">0</strong></span>
-        <span>最佳 <strong id="best">0</strong></span>
-        <span id="timer-stat" hidden>剩余 <strong id="timer">60</strong></span>
-        <span class="lives" id="lives-stat">护盾 <strong id="lives">3</strong></span>
-      </div>
-    </header>
-
     <main>
-      <section id="stage" class="menu-open">
-        <canvas id="scenery" aria-hidden="true"></canvas>
-        <canvas id="game" tabindex="0" inert aria-label="手势切水果游戏区域"></canvas>
+      <section id="stage" class="menu-open" aria-label="流光果园游戏">
+        <canvas id="game" tabindex="0" inert aria-label="切水果游戏区域。鼠标模式下也可用方向键移动、空格切割"></canvas>
 
-        <div class="topline" inert>
-          <span id="status" role="status">等待开始</span>
-          <div class="mode-switch" role="group" aria-label="控制模式">
-            <button id="mode-camera" class="mode-button active" aria-pressed="true">手势控制</button>
-            <button id="mode-mouse" class="mode-button" aria-pressed="false">鼠标控制</button>
-          </div>
+        <div class="hud">
+          <span class="score">得分 <strong id="score">0</strong></span>
+          <span class="best">最佳 <strong id="best">0</strong></span>
+          <span id="timer-stat" hidden>剩余 <strong id="timer">60</strong></span>
+          <span id="lives-stat">
+            <span class="sr-only">剩余护盾 <strong id="lives">3</strong></span>
+            <span class="hearts" aria-hidden="true"><span>♥</span><span>♥</span><span>♥</span></span>
+          </span>
+          <button id="pause" class="icon-button secondary" type="button" aria-label="暂停" disabled><span class="pause-icon" aria-hidden="true"></span></button>
         </div>
-        <div id="flow-meter" class="ready" aria-label="流光蓄能">
-          <div class="flow-meta">
-            <span id="flow-label">流光蓄能</span>
-            <span id="flow-value">0%</span>
-          </div>
+        <p id="combo-readout" hidden></p>
+        <div id="flow-meter" aria-label="流光蓄能">
+          <div class="flow-meta"><span id="flow-label">流光蓄能</span><span id="flow-value">0%</span></div>
           <div class="flow-track"><i id="flow-fill"></i></div>
         </div>
+        <div class="preview">
+          <video id="video" autoplay muted playsinline aria-hidden="true"></video>
+          <canvas id="skeleton" aria-hidden="true"></canvas>
+        </div>
+        <p id="status" role="status" hidden></p>
 
         <div id="welcome">
-          <h2>选择玩法</h2>
-          <div class="round-select" role="group" aria-label="玩法">
-            <button id="arcade" type="button" aria-pressed="false">60 秒街机</button>
-            <button id="classic" type="button" aria-pressed="true">经典护盾</button>
+          <p class="wordmark" lang="en">SUNSET SLICE</p>
+          <h1>流光果园</h1>
+          <p class="intro-text">伸出食指 · 切开水果 · 挑战高分</p>
+          <div class="showcase" aria-hidden="true">
+            <img class="hero-melon" src="/src/fruit/assets/fruits/watermelon-whole.webp" alt="">
+            <img class="hero-orange" src="/src/fruit/assets/fruits/orange-whole.webp" alt="">
+            <img class="hero-berry" src="/src/fruit/assets/fruits/strawberry-whole.webp" alt="">
           </div>
-          <p id="round-rules">避开炸弹，护盾用完时结算。</p>
-          <div class="camera-choice">
-            <select id="device" aria-label="选择摄像头">
-              <option value="">系统默认摄像头</option>
-            </select>
-            <button id="refresh" class="secondary">刷新设备</button>
+          <button id="start-game" class="primary"><span class="play-icon" aria-hidden="true"></span>开始游戏</button>
+          <div class="welcome-actions" role="group" aria-label="输入方式">
+            <button id="camera" class="secondary" type="button" aria-pressed="false">手势模式</button>
+            <button id="mouse" class="secondary" type="button" aria-pressed="true">鼠标模式</button>
           </div>
-          <button id="camera">开启摄像头</button>
-          <button id="mouse" class="secondary">鼠标 / 触屏试玩</button>
-          <p class="privacy">视频仅在本机处理，不录制、不上传。</p>
-          <p id="error" role="alert"></p>
-        </div>
-
-        <div id="gameover" hidden>
-          <small>本局结束</small>
-          <h2 id="final-score">0 分</h2>
-          <p id="final-note">炸弹耗尽了你的生命。</p>
-          <div><button id="again">再来一局</button><button id="result-menu" class="secondary">选择玩法</button></div>
+          <button id="home-settings" class="text-button" type="button"><span aria-hidden="true">⚙</span> 设置</button>
+          <div class="round-picker">
+            <div class="round-select" role="group" aria-label="玩法">
+              <button id="arcade" class="text-button" type="button" aria-pressed="false">60 秒街机</button>
+              <button id="classic" class="text-button" type="button" aria-pressed="true">经典护盾</button>
+            </div>
+            <p id="round-rules">避开炸弹，护盾用完时结算。</p>
+          </div>
         </div>
 
         <dialog id="pause-menu" aria-labelledby="pause-title">
           <h2 id="pause-title">游戏暂停</h2>
-          <div><button id="resume" autofocus>继续</button><button id="pause-exit" class="secondary">选择玩法</button></div>
-        </dialog>
-
-        <div class="preview">
-          <video id="video" autoplay muted playsinline></video>
-          <canvas id="skeleton"></canvas>
-        </div>
-
-        <div class="bottomline" inert>
-          <span id="hint">按住鼠标或触屏划动；方向键移动，空格切割</span>
-          <div class="effect-toggles" aria-label="反馈效果">
-            <button id="sound-toggle" class="toggle active" aria-pressed="true">声音</button>
-            <button id="shake-toggle" class="toggle active" aria-pressed="true">动效</button>
-            <button id="preview-toggle" class="toggle active" aria-pressed="true" hidden>预览</button>
-            <button id="pause" class="secondary" disabled>暂停</button>
-            <button id="stop" class="secondary">停止摄像头</button>
+          <p class="dialog-score" id="pause-score"></p>
+          <div class="dialog-actions">
+            <button id="resume" class="primary" autofocus>继续</button>
             <button id="reset" class="secondary">重新开始</button>
           </div>
-        </div>
+          <div class="dialog-links">
+            <button id="pause-settings" class="text-button">设置</button>
+            <button id="pause-exit" class="text-button">返回首页</button>
+          </div>
+        </dialog>
+
+        <dialog id="gameover" aria-labelledby="result-title">
+          <h2 id="result-title">本局结束</h2>
+          <p class="dialog-score" id="final-score">0 分</p>
+          <p id="final-note"></p>
+          <div class="dialog-actions">
+            <button id="again" class="primary" autofocus>重新开始</button>
+            <button id="result-menu" class="secondary">返回首页</button>
+          </div>
+          <button id="result-settings" class="text-button">设置</button>
+        </dialog>
+
+        <dialog id="settings" aria-labelledby="settings-title">
+          <h2 id="settings-title">设置</h2>
+          <p id="setup-note" hidden>允许访问摄像头后，伸直食指试挥一次即可开始。画面只在本机处理。</p>
+          <div class="settings-group" id="feedback-settings" aria-label="反馈效果">
+            <button id="sound-toggle" class="secondary active" aria-pressed="true">声音</button>
+            <button id="shake-toggle" class="secondary active" aria-pressed="true">动效</button>
+            <button id="preview-toggle" class="secondary active" aria-pressed="true">摄像头预览</button>
+          </div>
+          <div class="settings-group" id="settings-input" aria-label="游戏控制模式" hidden>
+            <button id="mode-camera" class="secondary" aria-pressed="false">手势控制</button>
+            <button id="mode-mouse" class="secondary" aria-pressed="false">鼠标控制</button>
+            <button id="apply-camera" class="secondary" hidden>应用设备</button>
+            <button id="stop" class="secondary">停止摄像头并返回首页</button>
+          </div>
+          <div class="camera-choice">
+            <label class="sr-only" for="device">选择摄像头</label>
+            <select id="device">
+              <option value="">系统默认摄像头</option>
+            </select>
+            <button id="refresh" class="secondary">刷新设备</button>
+          </div>
+          <p id="error" role="alert"></p>
+          <div class="dialog-actions">
+            <button id="setup-start" class="primary" hidden>开启摄像头</button>
+            <button id="setup-mouse" class="secondary" hidden>改用鼠标</button>
+            <button id="settings-close" class="secondary" autofocus>返回</button>
+          </div>
+          <a id="tracking-link" href="./index.html">返回手势追踪</a>
+        </dialog>
       </section>
     </main>
-
-    <footer>
-      <a href="/">返回手势追踪</a>
-    </footer>
-
     <script type="module" src="/src/fruit/main.ts"></script>
   </body>
 </html>

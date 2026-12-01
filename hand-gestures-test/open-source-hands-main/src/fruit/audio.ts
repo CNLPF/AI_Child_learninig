@@ -1,9 +1,9 @@
-export type FruitSound = 'apple' | 'orange' | 'lime' | 'watermelon' | 'strawberry' | 'kiwi';
+export type FruitSound = 'apple' | 'orange' | 'mango' | 'watermelon' | 'strawberry' | 'kiwi';
 
 const BASE_PITCH: Record<FruitSound, number> = {
   apple: 520,
   orange: 430,
-  lime: 610,
+  mango: 610,
   watermelon: 590,
   strawberry: 660,
   kiwi: 480,
